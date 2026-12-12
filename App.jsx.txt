@@ -1098,7 +1098,22 @@ function buildDays(planIn, shuffle) {
     }
     if (cardioMins) items.push({ id: cardioId, min: cardioMins, note: "finisher, easy pace" });
     if (stretchMins) STRETCH_BLOCK.slice(0, 3).forEach((x) => items.push({ ...x }));
-    days[dow] = { title: t.title, sub: t.sub, back: t.back, items };
+    days[dow] = { title: t.title, sub: t.sub, back: t.back, tpl: key, items, used, seed };
+  });
+  // Extra lifts for a day when there's more time than the plan's usual length. Picked
+  // after every day's normal session, so the usual week never changes because of them.
+  lift.forEach((dow) => {
+    const d = days[dow];
+    const t = TEMPLATES[d.tpl];
+    const used = [...d.used];
+    const more = [];
+    for (const slot of [...t.slots.slice(used.length), ...BACKFILL]) {
+      if (used.length >= 6) break;
+      const got = pick(slot, used, d.seed);
+      if (got) { used.push(got); week.push(got); more.push(got); }
+    }
+    d.more = more.map(mk);
+    delete d.used; delete d.seed;
   });
 
   const rest = [0, 1, 2, 3, 4, 5, 6].filter((d) => !lift.includes(d)).sort((a, b) => weekOrder(a) - weekOrder(b));
@@ -1131,6 +1146,88 @@ const BACKCARE = { title: "Back care", sub: "Gentle version for a sore back", it
 const needsWarmup = (items) => (items || []).some((x) => x.sets || (x.min && x.id !== "walk"));
 const sessionFor = (key) => (key === "travel" ? TRAVEL : key === "backcare" ? BACKCARE : DAYS[key]);
 
+/* ---------- flexible sessions ----------
+   Not every week looks the same. Three things make the plan bend instead of break:
+   - Next up: lifting sessions run in order. A missed one rolls on to the next day you
+     train instead of disappearing, and morning or afternoon makes no difference.
+   - Pick your time: the same session at 20 to 75 minutes. Short on time, whole
+     accessories go first (main lifts stay at full weight and full sets). More time adds
+     lifts, then a cardio finisher and a stretch.
+   - Cardio + power set: warm-up, steady cardio, then two heavy sets of the main lift.
+   A session remembers which planned day it covered in `slot`, so a Tuesday session done
+   on Thursday ticks Tuesday off. Older saves have no slot: their `key` was the weekday. */
+const WARM_MINS = 9; // 5 min warm-up + about 4 min movement block
+const isLiftDay = (d) => !!(DAYS[d] && DAYS[d].items.some((x) => x.sets));
+const slotOf = (x) => (typeof x.slot === "number" ? x.slot : typeof x.key === "number" ? x.key : null);
+function nextUp(sessions, today) {
+  const dow = dowOf(today), ws = weekStart(today);
+  const order = [0, 1, 2, 3, 4, 5, 6].filter(isLiftDay).sort((a, b) => weekOrder(a) - weekOrder(b));
+  const week = (sessions || []).filter((x) => x.date >= ws && x.date <= today);
+  const done = new Set(week.map(slotOf).filter((k) => k != null));
+  const pending = order.filter((d) => !done.has(d));
+  const due = order.filter((d) => weekOrder(d) <= weekOrder(dow)).length;
+  const trainedToday = week.some((x) => x.date === today);
+  const behind = order.length - pending.length < due;
+  const pick = !trainedToday && pending.length && behind ? pending[0] : dow;
+  return { dow: pick, rolled: pick !== dow, left: pending.length, from: pick !== dow ? DOWL[pick] : null };
+}
+// Re-pair supersets after the list changes: 2nd with 3rd, 4th with 5th, as buildDays does.
+function pairUp(items) {
+  const out = items.map((x) => { const y = { ...x }; delete y.pair; return y; });
+  const lifts = out.filter((x) => x.sets);
+  for (let k = 1; k + 1 < lifts.length; k += 2) { lifts[k].pair = lifts[k + 1].id; lifts[k + 1].pair = lifts[k].id; }
+  return out;
+}
+const itemMins = (it) => (it.sets ? 7 : it.min ? it.min : it.sec ? 1.5 : 0);
+const sessionMins = (items) => Math.round((needsWarmup(items) ? WARM_MINS : 0) + items.reduce((n, it) => n + itemMins(it), 0));
+function fitSession(day, mins, planIn, dow) {
+  const plan = { ...DEFAULT_PLAN, ...(planIn || {}) };
+  if (!day || !day.items.length || !mins || mins === plan.mins) return { ...day, dropped: [] };
+  const kit = plan.equipment || [];
+  if (!day.items.some((x) => x.sets)) {
+    // Cardio or mobility day: stretch or shrink the cardio, keep the rest.
+    const fixed = day.items.filter((x) => !(x.min && x.id !== "walk")).reduce((n, it) => n + itemMins(it), 0);
+    const items = day.items.map((x) => (x.min && x.id !== "walk" ? { ...x, min: clamp(Math.round(mins - WARM_MINS - fixed), 10, 60) } : x.id === "walk" ? { ...x, min: clamp(mins, 15, 90) } : { ...x }));
+    return { ...day, items, dropped: [] };
+  }
+  const lifts = [...day.items.filter((x) => x.sets), ...(day.more || [])];
+  const extras = day.items.filter((x) => !x.sets);
+  const cardioMins = plan.cardio === "combined" ? clamp(Math.round(mins * 0.25), 8, 15) : 0;
+  const stretchMins = plan.stretch === "combined" ? 6 : 0;
+  let n = clamp(Math.round((mins - WARM_MINS - cardioMins - stretchMins) / 7), 2, 6);
+  if (day.tpl && day.tpl.startsWith("full") && mins >= 45) n = clamp(n + 1, 2, 6);
+  const kept = lifts.slice(0, n);
+  const dropped = day.items.filter((x) => x.sets).slice(n).map((x) => EX[x.id].name);
+  let items = [...kept];
+  extras.forEach((x) => {
+    if (x.min) { if (cardioMins) items.push({ ...x, min: cardioMins }); }
+    else if (stretchMins) items.push({ ...x });
+  });
+  if (mins > plan.mins) {
+    let spare = mins - sessionMins(items);
+    if (spare >= 8 && !items.some((x) => x.min)) { const m = clamp(Math.round(spare - 5), 8, 15); items.push({ id: cardioFor(kit), min: m, note: "finisher, easy pace" }); spare -= m; }
+    if (spare >= 4 && !items.some((x) => x.sec)) STRETCH_BLOCK.slice(0, 3).forEach((x) => items.push({ ...x }));
+  }
+  return { ...day, items: pairUp(items), dropped };
+}
+// Cardio first, then the week's next main lift done heavy. Counts as that day's session.
+function powerSession(liftDow, mins, planIn) {
+  const plan = { ...DEFAULT_PLAN, ...(planIn || {}) };
+  const day = DAYS[liftDow];
+  const main = day && day.items.find((x) => x.sets);
+  if (!main) return null;
+  const cardioId = cardioFor(plan.equipment || []);
+  const lift = { ...main, sets: 2, lo: 3, hi: 5, rest: 150, power: true,
+    tip: "Power set: two easy ramp-up sets first, then two heavy sets of 3 to 5. Leave one rep in the tank." };
+  delete lift.pair;
+  return {
+    title: "Cardio + power set", sub: `Steady cardio, then ${EX[main.id].name.toLowerCase()} heavy to finish`,
+    back: day.back && SPINE.includes(main.id),
+    items: [{ id: cardioId, min: clamp(Math.round(mins - WARM_MINS - 9), 10, 60), note: "steady, you can still talk" }, lift],
+    dropped: [],
+  };
+}
+
 /* ---------- why + outcomes ---------- */
 const DEFAULT_WHYS = [];
 const OUTCOMES = [
@@ -1145,7 +1242,7 @@ const OUTCOMES = [
 
 /* ---------- storage ---------- */
 const KEY = "sharpen-v1";
-export const APP_VERSION = "2.1.0";
+export const APP_VERSION = "2.2.0";
 
 /* Storage, written on the assumption that the device will try to lose your log.
    A real training history was lost to this: the phone cleared the app's storage,
@@ -1274,12 +1371,17 @@ const DEFAULT = {
 const blankHabits = { protein: 0, water: 0, steps: 0, moves: 0, pelvic: false, stretch: false, bed: false, jab: false };
 
 /* ---------- training logic ---------- */
-function lastFor(sessions, id) {
-  for (let i = sessions.length - 1; i >= 0; i--) {
-    const it = sessions[i].items.find((x) => x.id === id && x.sets && x.sets.some((q) => q.done));
-    if (it) return { date: sessions[i].date, sets: it.sets.filter((q) => q.done) };
-  }
-  return null;
+// A power set (2 heavy sets of 3 to 5) shouldn't set the weight for a normal 3 x 8, so
+// normal lifts look past them. A power set looks for the last power set first.
+function lastFor(sessions, id, power) {
+  const find = (want) => {
+    for (let i = sessions.length - 1; i >= 0; i--) {
+      const it = sessions[i].items.find((x) => x.id === id && !!x.power === want && x.sets && x.sets.some((q) => q.done));
+      if (it) return { date: sessions[i].date, sets: it.sets.filter((q) => q.done) };
+    }
+    return null;
+  };
+  return power ? find(true) || find(false) : find(false);
 }
 // Time off changes what the app puts on the bar.
 //  up to 10 days   - normal progression, nudge up when every rep was hit
@@ -1327,7 +1429,7 @@ function suggest(it, last, today) {
 }
 function prefill(it, sessions, back, today) {
   if (it.min || it.sec) return { ...it, done: false };
-  const last = lastFor(sessions, it.id);
+  const last = lastFor(sessions, it.id, it.power);
   let { w, note: hint } = suggest(it, last, today);
   if (!it.bw && !w && it.kg == null) { w = null; hint = "No weight recorded for this one yet. Pick one and log it."; }
   if (it.tip) hint = hint ? `${it.tip} ${hint}` : it.tip;
@@ -1350,19 +1452,20 @@ const GAINS = [
   "Deeper sleep and a better mood",
   "Strong enough at 60 to keep up with anyone",
 ];
-function coachLine({ hour, dow, trained, done, total, weekCount, jab, travel, missedYesterday, name, goal, toGo, weighedToday, trainTime }) {
+function coachLine({ hour, dow, nextDow, trained, done, total, weekCount, jab, travel, missedYesterday, name, goal, toGo, weighedToday, trainTime }) {
   const gain = GAINS[(dow + hour) % GAINS.length].toLowerCase();
-  const plan = DAYS[dow] || { title: "Today", items: [] };
+  const plan = DAYS[nextDow != null ? nextDow : dow] || { title: "Today", items: [] };
   const restDay = !plan.items.some((x) => x.sets);
   const target = goal ? `${goal} kg` : "where you're going";
   if (travel) return "Travel day, no excuses. Twenty-minute hotel session and the streak stays alive.";
   if (jab) return "Jab day and the big session. Protein first, water in, then earn it. Saturday's the longest workout of the week.";
   if (!trained && missedYesterday && hour < 12) return "Yesterday's gone. The rule is never miss two. Get today done.";
-  if (goal && dow === 5 && !weighedToday && hour < 9) return "Friday weigh-in. Straight after the toilet, before food. The weekly trend is the truth.";
+  if (goal && dow === 5 && !weighedToday && hour < 9) return "Friday weigh-in. Straight after the toilet, before food. The trend line is the truth, not one reading.";
   const tHour = trainTime ? Number(trainTime.split(":")[0]) : 9;
   if (hour <= tHour && !trained && !restDay) return trainTime
     ? `${trainTime}, ${name}. ${plan.title} is loaded. Every session is a step to ${target}.`
     : `${plan.title} today, ${name}. Whenever it suits. Every session is a step to ${target}.`;
+  if (!trained && !restDay && hour >= 11 && hour < 19) return "No session yet, and that's fine. Afternoon works just as well. Pick 30 minutes on Train if that's all you've got.";
   if (done >= total - 1) return `Nearly a perfect day. Finish it off. This is how ${target} happens.`;
   if (trained && done < total / 2) return "Session's done. Don't leave the rest on the table: protein, water, and get up from that desk.";
   if (weekCount >= 4) return `${weekCount} sessions this week. That's the guy who gets to ${target}.`;
@@ -1633,7 +1736,7 @@ function Toggle({ on, onClick, label }) {
 }
 const Chip = ({ onClick, children }) => <button onClick={onClick} style={{ background: C.panel, borderRadius: 999, padding: "8px 12px", fontSize: 13, marginRight: 6, marginBottom: 6 }}>{children}</button>;
 
-function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habitsDone, habitsTotal, coach }) {
+function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habitsDone, habitsTotal, coach, g, gDone }) {
   const [editP, setEditP] = useState(false);
   const h = { ...blankHabits, ...(s.habits[today] || {}) };
   const P = s.profile;
@@ -1641,8 +1744,11 @@ function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habits
   const dow = dowOf(today);
   const cal = s.calendar && s.calendar.days ? s.calendar.days.find((d) => d.date === today) : null;
   const travel = cal && cal.travel;
-  const trained = s.sessions.some((x) => x.date === today);
-  const plan = DAYS[dow];
+  const trained = s.sessions.some((x) => x.date === today) || !!gDone;
+  const nu = nextUp(s.sessions, today);
+  const plan = DAYS[nu.dow];
+  const lighter = !trained ? lighterDay(g && g.day, today) : null;
+  const gEx = gExpiry(g || {}, today);
   const isJab = P.jabDay != null && P.jabDay === dow;
   const [whyI, setWhyI] = useState(dowOf(today) % Math.max(1, s.whys.length));
   const ws = weekStart(today);
@@ -1652,15 +1758,17 @@ function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habits
       <div className="wrap">
         {/* session */}
         <div style={{ background: C.panel, borderRadius: 20, padding: 18, marginTop: 4 }}>
-          <div className="sub">{travel ? "Travel day" : `${DOWL[dow]}'s session`}</div>
+          <div className="sub">{travel ? "Travel day" : nu.rolled ? `Next up: ${nu.from}'s session` : `${DOWL[dow]}'s session`}</div>
           <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 4 }}>
             <div style={{ flex: 1 }}>
               <div className="h2" style={{ fontSize: 22 }}>{travel ? TRAVEL.title : plan.title}</div>
               <div className="sub">{travel ? TRAVEL.sub : plan.sub}</div>
+              {!travel && !trained && plan.items.some((x) => x.sets) && <div className="sub" style={{ marginTop: 4 }}>{lighter ? `${lighter} A shorter session, or cardio with one power set, would suit today.` : "Short on time or later in the day? Pick 20 to 75 minutes on Train."}</div>}
+              {gDone && !s.sessions.some((x) => x.date === today) && <div className="sub" style={{ marginTop: 4, color: C.sage }}>{gDone.text} counts as today's cardio.</div>}
             </div>
             {trained ? <div style={{ color: C.sage, fontWeight: 700, display: "flex", gap: 6, alignItems: "center" }}><Check size={18} />Done</div>
               : (travel || (plan.items && plan.items.length))
-                ? <button className="pill go" onClick={() => goTrain(travel ? "travel" : dow)}>{s.active ? "Resume" : "Start"}</button>
+                ? <button className="pill go" onClick={() => goTrain(travel ? "travel" : nu.dow)}>{s.active ? "Resume" : "Start"}</button>
                 : null}
           </div>
           <div style={{ display: "flex", gap: 6, marginTop: 14, overflowX: "auto" }}>
@@ -1672,11 +1780,13 @@ function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habits
           </div>
         </div>
 
+        {gEx && <div style={{ marginTop: 12, padding: 12, borderRadius: 14, border: `1px solid ${gEx.gone ? C.rose : C.sun}`, fontSize: 14 }}>{gEx.text}</div>}
+
         {/* week strip */}
         <div style={{ display: "flex", justifyContent: "space-between", margin: "18px 2px 6px" }}>
           {Array.from({ length: 7 }).map((_, i) => {
             const k = addDays(ws, i), d = dowOf(k);
-            const did = s.sessions.some((x) => x.date === k);
+            const did = s.sessions.some((x) => x.date === k) || (!isLiftDay(d) && !!gCardioOn(g, k));
             const c = s.calendar && s.calendar.days ? s.calendar.days.find((x) => x.date === k) : null;
             const isT = k === today;
             return (
@@ -1771,13 +1881,19 @@ function Train({ s, setS, today, pickDay, setPickDay, openEx, openPlan }) {
   const [summary, setSummary] = useState(null);
   const setA = (fn) => setS((o) => ({ ...o, active: typeof fn === "function" ? fn(o.active) : fn }));
 
-  const start = (key, back, firstOnly) => {
+  // `built` is the session as shown, already fitted to the time picked (or the
+  // cardio + power set version). A sore back still swaps to back care.
+  const start = (key, back, firstOnly, built, extra = {}) => {
     const k = back === "sore" ? "backcare" : key;
-    const plan = sessionFor(k);
+    const plan = back === "sore" || !built ? sessionFor(k) : built;
     const src = firstOnly ? plan.items.slice(0, 1) : plan.items;
-    setS((o) => ({ ...o, active: { date: today, key: k, title: plan.title + (firstOnly ? " (first lift)" : ""), back: back || null, warmId: "bike", warmMin: 5, phase: needsWarmup(src) ? "warm" : "work", warm: {}, idx: 0, items: src.map((it) => prefill(it, o.sessions, back, today)), startedAt: Date.now() } }));
+    const slot = back === "sore" ? null : typeof key === "number" ? key : null;
+    setS((o) => ({ ...o, active: { date: today, key: extra.key || k, slot, planned: extra.planned || null, title: plan.title + (firstOnly ? " (first lift)" : ""), back: back || null, warmId: "bike", warmMin: 5, phase: needsWarmup(src) ? "warm" : "work", warm: {}, idx: 0, items: src.map((it) => prefill(it, o.sessions, back, today)), startedAt: Date.now() } }));
   };
-  const [askBack, setAskBack] = useState(null);
+  const [askBack, setAskBack] = useState(null); // { key, built, extra } waiting on the back check
+  const [fitMins, setFitMins] = useState(null); // minutes picked for today, null = the plan's usual
+  const [mode, setMode] = useState("lift"); // "lift" | "power"
+  useEffect(() => { setFitMins(null); setMode("lift"); }, [pickDay]);
   const [sure, setSure] = useState(false);
   const [swap, setSwap] = useState(null); // id being swapped
 
@@ -1845,19 +1961,52 @@ function Train({ s, setS, today, pickDay, setPickDay, openEx, openPlan }) {
 
   if (!A) {
     const key = pickDay;
-    const plan = sessionFor(key);
+    const base = sessionFor(key);
+    const nu = nextUp(s.sessions, today);
+    const trainedToday = s.sessions.some((x) => x.date === today);
+    const flexible = typeof key === "number" && base.items.length > 0 && base.items.some((x) => x.min || x.sets);
+    const lifting = typeof key === "number" && isLiftDay(key);
+    const mins = fitMins || uPlan.mins;
+    const usePower = lifting && mode === "power";
+    const plan = usePower ? powerSession(key, mins, uPlan) : flexible ? fitSession(base, mins, uPlan, key) : { ...base, dropped: [] };
+    const extra = { planned: flexible ? mins : null };
+    const total = sessionMins(plan.items);
+    const chip = (on) => ({ padding: "0 14px", minHeight: 40, borderRadius: 999, flexShrink: 0, fontSize: 14, fontWeight: on ? 700 : 600, background: on ? C.sun : C.panel, color: on ? C.night : C.paper });
     return (
       <div className="wrap" style={{ paddingTop: 28 }}>
         <h1 className="h1">Train</h1>
         <div style={{ display: "flex", gap: 6, overflowX: "auto", margin: "16px 0" }}>
           {[1, 2, 3, 4, 5, 6, 0, "travel"].map((d) => (
             <button key={d} onClick={() => setPickDay(d)} style={{ padding: "8px 12px", borderRadius: 999, flexShrink: 0, background: pickDay === d ? C.sun : C.panel, color: pickDay === d ? C.night : C.paper, fontWeight: 600, fontSize: 14 }}>
-              {d === "travel" ? "Hotel" : DOW[d]}
+              {d === "travel" ? "Hotel" : DOW[d]}{d === nu.dow && !trainedToday ? " ·" : ""}
             </button>
           ))}
         </div>
+        {key === nu.dow && nu.rolled && (
+          <div className="sub" style={{ marginBottom: 10 }}>Next up. {nu.from}'s session rolled on, so nothing's lost. Morning or afternoon, it's the same session.</div>
+        )}
+        {lifting && (
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }} role="group" aria-label="Kind of session">
+            {[["lift", "Lifting"], ["power", "Cardio + power set"]].map(([k, t]) => (
+              <button key={k} aria-pressed={mode === k} onClick={() => setMode(k)} style={chip(mode === k)}>{t}</button>
+            ))}
+          </div>
+        )}
         <div className="h2" style={{ fontSize: 24 }}>{plan.title}</div>
         <div className="sub">{plan.sub}</div>
+        {flexible && (
+          <div style={{ marginTop: 12 }}>
+            <div className="sub" style={{ color: C.paper, fontWeight: 600, marginBottom: 6 }}>How long have you got?</div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 6 }} role="group" aria-label="Minutes">
+              {MINS_CHOICES.map((m) => (
+                <button key={m} aria-pressed={mins === m} onClick={() => setFitMins(m)} style={{ ...chip(mins === m), padding: 0, borderRadius: 12, minHeight: 44 }}>{m}</button>
+              ))}
+            </div>
+            <div className="sub" style={{ marginTop: 8 }}>
+              About {total} min{plan.dropped && plan.dropped.length ? `. To fit the time, today leaves out ${plan.dropped.length === 1 ? plan.dropped[0] : plan.dropped.slice(0, -1).join(", ") + " and " + plan.dropped[plan.dropped.length - 1]}. The main lifts stay at full weight.` : mins > uPlan.mins && lifting && !usePower ? ". Extra time adds lifts, then a finisher and a stretch." : "."}
+            </div>
+          </div>
+        )}
         {!(uPlan.equipment || []).length && plan.items.some((x) => x.sets) && (
           <button onClick={openPlan} style={{ display: "block", width: "100%", textAlign: "left", marginTop: 12, padding: "12px 14px", borderRadius: 14, background: C.panel, borderLeft: `3px solid ${C.sun}` }}>
             <div style={{ fontWeight: 600 }}>No equipment ticked</div>
@@ -1870,7 +2019,7 @@ function Train({ s, setS, today, pickDay, setPickDay, openEx, openPlan }) {
         </div>}
         <div style={{ marginTop: 16 }}>
           {plan.items.map((it, i) => {
-            const last = lastFor(s.sessions, it.id);
+            const last = lastFor(s.sessions, it.id, it.power);
             let sug = it.min || it.sec ? null : suggest(it, last, today);
             if (sug && !sug.w && it.kg == null) sug = { w: null };
             return (
@@ -1895,24 +2044,24 @@ function Train({ s, setS, today, pickDay, setPickDay, openEx, openPlan }) {
         </div>
         {plan.items.length > 0 && (
           <button className="pill go" style={{ width: "100%", marginTop: 20, padding: 16, fontSize: 17 }}
-            onClick={() => (plan.back ? setAskBack(key) : start(key))}>Start {plan.title}</button>
+            onClick={() => (plan.back ? setAskBack({ key, built: plan, extra }) : start(key, null, false, plan, extra))}>Start {plan.title}</button>
         )}
-        {plan.items.some((x) => x.sets) && typeof key === "number" && (
+        {plan.items.some((x) => x.sets) && typeof key === "number" && !usePower && (
           <button className="pill ghost" style={{ width: "100%", marginTop: 10, padding: 13 }}
             onClick={() => setS((o) => ({ ...o, shuffles: { ...(o.shuffles || {}), [key]: ((o.shuffles || {})[key] || 0) + 1 } }))}>
             <Shuffle size={16} style={{ verticalAlign: -3, marginRight: 8 }} />Reshuffle this session
           </button>
         )}
         {plan.items.length === 0 && <p className="sub" style={{ marginTop: 18 }}>Nothing scheduled. Recovery is part of the plan — or change your days under Coach, Your plan.</p>}
-        {plan.items[0] && plan.items[0].sets && (
-          <button onClick={() => start(key, null, true)} style={{ display: "block", margin: "14px auto 0", color: C.mist, fontSize: 14 }}>Flat today? Do the first lift properly and call it.</button>
+        {plan.items[0] && plan.items[0].sets && !usePower && (
+          <button onClick={() => start(key, null, true, plan, extra)} style={{ display: "block", margin: "14px auto 0", color: C.mist, fontSize: 14 }}>Flat today? Do the first lift properly and call it.</button>
         )}
         {askBack !== null && (
           <Sheet onClose={() => setAskBack(null)}>
             <h2 className="h2" style={{ fontSize: 22 }}>Quick back check</h2>
             <p className="sub">Squats and hinges load the lower back. How does it feel right now?</p>
             {[["good", "Good to go", "Full session as planned."], ["tight", "A bit tight", "Spine-loaded lifts drop 10%, stop two reps shy."], ["sore", "Sore", "Swap to a gentle back-care session today."]].map(([v, t, d]) => (
-              <button key={v} onClick={() => { start(askBack, v); setAskBack(null); }} style={{ display: "block", width: "100%", textAlign: "left", padding: 16, marginTop: 10, borderRadius: 14, background: C.panel }}>
+              <button key={v} onClick={() => { start(askBack.key, v, false, askBack.built, askBack.extra); setAskBack(null); }} style={{ display: "block", width: "100%", textAlign: "left", padding: 16, marginTop: 10, borderRadius: 14, background: C.panel }}>
                 <div style={{ fontWeight: 700 }}>{t}</div><div className="sub">{d}</div>
               </button>
             ))}
@@ -1992,7 +2141,9 @@ function Train({ s, setS, today, pickDay, setPickDay, openEx, openPlan }) {
         if (prev > 0 && now > prev) prs.push(`${EX[it.id].name}: ${now} kg (was ${prev})`);
       });
       const mins = Math.max(1, Math.round((Date.now() - A.startedAt) / 60000));
-      const rec = { date: A.date, key: A.key, title: A.title, back: A.back, mins, note, warmup: !!(A.warm && A.warm.warmup), movement: WARMUP.filter((id) => A.warm && A.warm[id]).length, items: items.map((it) => ({ id: it.id, lo: it.lo, hi: it.hi, sets: it.sets, done: it.done, min: it.min, sec: it.sec })) };
+      const rec = { date: A.date, key: A.key, title: A.title, back: A.back, mins, note, warmup: !!(A.warm && A.warm.warmup), movement: WARMUP.filter((id) => A.warm && A.warm[id]).length, items: items.map((it) => ({ id: it.id, lo: it.lo, hi: it.hi, sets: it.sets, done: it.done, min: it.min, sec: it.sec, ...(it.power ? { power: true } : {}) })) };
+      if (typeof A.slot === "number") rec.slot = A.slot; // which planned day this covered
+      if (A.planned) rec.planned = A.planned; // the minutes he picked
       setS((o) => ({ ...o, active: null, sessions: [...o.sessions, rec] }));
       setNote("");
       setSummary({ sets, vol, prs, mins, line: DONE_LINES[s.sessions.length % DONE_LINES.length], gain: GAINS[s.sessions.length % GAINS.length] + "." });
@@ -2084,14 +2235,60 @@ function Train({ s, setS, today, pickDay, setPickDay, openEx, openPlan }) {
   );
 }
 
+/* ---------- Weight trend ---------- */
+// A smoothed trend (about 10% per day, as Hacker's Diet and Happy Scale do) so one salty
+// dinner doesn't read as a gain. Uneven gaps between weigh-ins are allowed for.
+const r1 = (n) => Math.round(n * 10) / 10;
+function weightTrend(W) {
+  const pts = W.map((x) => ({ date: x.date, kg: Number(x.kg) })).filter((x) => isFinite(x.kg) && x.kg > 0);
+  if (!pts.length) return [];
+  // Start the line from the first week's average, so one odd first reading doesn't skew it.
+  const first = pts.filter((x) => daysBetween(pts[0].date, x.date) < 7);
+  let t = first.reduce((n, x) => n + x.kg, 0) / first.length, prevDate = null;
+  return pts.map((x) => {
+    if (prevDate) { const gap = Math.max(1, daysBetween(prevDate, x.date)); t = t + (1 - Math.pow(0.9, gap)) * (x.kg - t); }
+    prevDate = x.date;
+    return { date: x.date, kg: x.kg, trend: t };
+  });
+}
+// Straight-line fit through the readings since `from`: kg per day.
+function slopeSince(T, from) {
+  const pts = T.filter((p) => p.date >= from);
+  if (pts.length < 3) return null;
+  const xs = pts.map((p) => daysBetween(from, p.date)), n = pts.length;
+  const mx = xs.reduce((a, b) => a + b, 0) / n, my = pts.reduce((a, p) => a + p.kg, 0) / n;
+  let num = 0, den = 0;
+  pts.forEach((p, i) => { num += (xs[i] - mx) * (p.kg - my); den += (xs[i] - mx) ** 2; });
+  return den ? num / den : null;
+}
+function weightStats(W, today) {
+  const T = weightTrend(W);
+  if (!T.length) return { T, now: null, perWeek: null, d30: null };
+  const last = T[T.length - 1];
+  const span = daysBetween(T[0].date, last.date);
+  // Rate over the last four weeks, or everything if there's less. Needs a week of readings.
+  const from = span >= 28 ? addDays(last.date, -28) : T[0].date;
+  const sl = span >= 7 ? slopeSince(T, from) : null;
+  const perWeek = sl != null ? sl * 7 : null;
+  const from30 = addDays(last.date, -30);
+  const sl30 = span >= 21 ? slopeSince(T, span >= 30 ? from30 : T[0].date) : null;
+  const d30 = sl30 != null ? sl30 * Math.min(30, span) : null;
+  return { T, now: last.trend, perWeek, d30, d30Days: Math.min(30, span) };
+}
+
 /* ---------- Progress ---------- */
 function Progress({ s, setS, today }) {
   const trackWeight = { ...DEFAULT_PLAN, ...(s.plan || {}) }.trackWeight;
   const W = [...s.weighins].sort((a, b) => (a.date < b.date ? -1 : 1));
-  const cur = W.length ? W[W.length - 1].kg : s.profile.startKg;
-  const [entry, setEntry] = useState(cur);
-  const lost = Math.round((s.profile.startKg - cur) * 10) / 10;
-  const prev = W.length > 1 ? W[W.length - 2].kg : null;
+  const latest = W.length ? W[W.length - 1].kg : s.profile.startKg;
+  const [entry, setEntry] = useState(latest);
+  const ws0 = weightStats(W, today);
+  const cur = ws0.now != null ? r1(ws0.now) : latest;
+  const lost = r1(s.profile.startKg - cur);
+  const signed = (n) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(r1(n))}`;
+  const chartData = ws0.T.map((p) => ({ t: keyDate(p.date).getTime(), kg: p.kg, trend: r1(p.trend) }));
+  const loKg = Math.min(s.profile.goalKg || 999, ...ws0.T.map((p) => p.kg), cur);
+  const hiKg = Math.max(s.profile.startKg || 0, ...ws0.T.map((p) => p.kg), cur);
   const saveW = () => setS((o) => ({ ...o, weighins: [...o.weighins.filter((x) => x.date !== today), { date: today, kg: Number(entry) }] }));
   const ws = weekStart(today);
   const weekCount = s.sessions.filter((x) => x.date >= ws).length;
@@ -2113,22 +2310,29 @@ function Progress({ s, setS, today }) {
       <h1 className="h1">Progress</h1>
       {trackWeight && (<>
       <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginTop: 18 }}>
-        <span className="num" style={{ fontSize: 56, lineHeight: 1 }}>{cur}</span><span className="sub">kg now</span>
+        <span className="num" style={{ fontSize: 56, lineHeight: 1 }}>{cur}</span><span className="sub">kg trend</span>
       </div>
+      {W.length > 0 && <div className="sub" style={{ marginTop: 2 }}>Last reading {latest} kg on {fmtShort(W[W.length - 1].date)}</div>}
       <div className="sub" style={{ marginTop: 4, fontSize: 15 }}>
         <span style={{ color: C.sage, fontWeight: 700 }}>{lost > 0 ? `${lost} kg down` : "Starting line"}</span> from {s.profile.startKg} kg
         {s.profile.goalKg ? ` · ${Math.round((cur - s.profile.goalKg) * 10) / 10} kg to ${s.profile.goalKg}` : ""}
-        {prev != null ? ` · ${Math.round((cur - prev) * 10) / 10 > 0 ? "+" : ""}${Math.round((cur - prev) * 10) / 10} since last weigh-in` : ""}
       </div>
+      {(ws0.perWeek != null || ws0.d30 != null) && (
+        <div style={{ display: "flex", gap: 28, marginTop: 12 }}>
+          {ws0.perWeek != null && <div><div className="num" style={{ fontSize: 26, color: ws0.perWeek <= 0 ? C.sage : C.sun }}>{signed(ws0.perWeek)}<span style={{ fontSize: 14, color: C.mist }}> kg</span></div><div className="sub">a week</div></div>}
+          {ws0.d30 != null && <div><div className="num" style={{ fontSize: 26, color: ws0.d30 <= 0 ? C.sage : C.sun }}>{signed(ws0.d30)}<span style={{ fontSize: 14, color: C.mist }}> kg</span></div><div className="sub">over {ws0.d30Days} days</div></div>}
+        </div>
+      )}
       <div style={{ height: 180, marginTop: 14, marginLeft: -18 }}>
         <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={W.map((x) => ({ d: fmtShort(x.date), kg: x.kg }))}>
-            <XAxis dataKey="d" stroke={C.mist} fontSize={11} tickLine={false} axisLine={false} />
-            <YAxis domain={[Math.min(s.profile.goalKg || 999, cur) - 1, s.profile.startKg + 1]} stroke={C.mist} fontSize={11} tickLine={false} axisLine={false} width={40} />
+          <LineChart data={chartData}>
+            <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={(v) => fmtShort(new Date(v).toISOString().slice(0, 10))} stroke={C.mist} fontSize={11} tickLine={false} axisLine={false} minTickGap={24} />
+            <YAxis domain={[Math.floor(loKg - 1), Math.ceil(hiKg + 1)]} stroke={C.mist} fontSize={11} tickLine={false} axisLine={false} width={40} />
             <ReferenceLine y={s.profile.startKg} stroke={C.line} strokeDasharray="4 4" label={{ value: `Start ${s.profile.startKg}`, fill: C.mist, fontSize: 11, position: "insideTopRight" }} />
             {s.profile.goalKg && <ReferenceLine y={s.profile.goalKg} stroke={C.sage} strokeDasharray="4 4" label={{ value: `Goal ${s.profile.goalKg}`, fill: C.sage, fontSize: 11, position: "insideBottomRight" }} />}
-            <Tooltip contentStyle={{ background: C.deep, border: "none", borderRadius: 10, color: C.paper }} />
-            <Line type="monotone" dataKey="kg" stroke={C.sun} strokeWidth={3} dot={{ r: 4, fill: C.sun }} />
+            <Tooltip contentStyle={{ background: C.deep, border: "none", borderRadius: 10, color: C.paper }} labelFormatter={(v) => fmtShort(new Date(v).toISOString().slice(0, 10))} formatter={(v, n) => [`${v} kg`, n === "trend" ? "Trend" : "Scale"]} />
+            <Line type="monotone" dataKey="kg" stroke="none" isAnimationActive={false} dot={{ r: 3, fill: C.mist, fillOpacity: 0.55, stroke: "none" }} activeDot={{ r: 4 }} />
+            <Line type="monotone" dataKey="trend" stroke={C.sun} strokeWidth={3} dot={false} isAnimationActive={false} />
           </LineChart>
         </ResponsiveContainer>
       </div>
@@ -2136,7 +2340,7 @@ function Progress({ s, setS, today }) {
         <Stepper value={entry} step={0.1} dec onChange={setEntry} unit="kg" width={84} />
         <button className="pill go" onClick={saveW}>Log today's weight</button>
       </div>
-      <p className="sub" style={{ marginTop: 8 }}>Weigh in Friday mornings, straight after the toilet, before food. Low-water days make the scale lie.</p>
+      <p className="sub" style={{ marginTop: 8 }}>The dots are the scale, the line is the trend. Weigh in as many mornings as suits, straight after the toilet, before food. Daily ups and downs are mostly water, so go by the line.</p>
       </>)}
 
       <h2 className="h2" style={{ marginTop: 28 }}>This week</h2>
@@ -2719,6 +2923,181 @@ function planSummary(s) {
   return out;
 }
 
+/* ---------- Garmin ----------
+   Reads Ben's own Garmin Connect data with a Personal API key he makes himself.
+   The key, the short-lived token and the cached readings live in their own
+   localStorage entry, outside sharpen-v1. So they never reach the backup file,
+   the IndexedDB mirror or the snapshots, and the data contract is untouched.
+   What a sync changes in the main data is additive only:
+     - a Garmin weight is added for a date that has no weigh-in yet (src: "garmin");
+       a weight typed by hand always wins;
+     - the steps habit becomes the larger of what's logged and Garmin's count.
+   Sessions are never written. Rides, runs and walks are only read, to show a
+   cardio day as done. One token call plus five reads, at most once a day. */
+// Off for now: Garmin's Personal API doesn't allow calls straight from a web app
+// (no CORS headers, checked 12 Dec 2026). Turn on once a relay exists.
+const GARMIN_ON = false;
+const GKEY = "sharpen-garmin";
+const GBASE = "https://personal.connectapi.garmin.com";
+const GTOKEN = "/personalapitoken-service/personal-api/personal-api-key/token";
+function gLoad() { try { return JSON.parse(window.localStorage.getItem(GKEY) || "{}") || {}; } catch (e) { return {}; } }
+function gSave(g) { try { window.localStorage.setItem(GKEY, JSON.stringify(g)); return true; } catch (e) { return false; } }
+const GCARDIO = /run|cycl|bik|ride|walk|hik|swim|row|elliptic|stair|cardio/i;
+function gErr(kind, code) { const e = new Error(kind); e.kind = kind; e.code = code || null; return e; }
+async function gFetch(url, opts) {
+  let r;
+  try { r = await fetch(url, opts); } catch (e) { throw gErr("blocked"); }
+  if (r.status === 401 || r.status === 403) throw gErr("key", r.status);
+  if (r.status === 429) throw gErr("busy", 429);
+  if (r.status === 204) return null;
+  if (!r.ok) throw gErr("error", r.status);
+  try { return await r.json(); } catch (e) { throw gErr("error", "bad reply"); }
+}
+async function garminToken(g, now = Date.now()) {
+  if (g.token && g.tokenExp && g.tokenExp > now + 5 * 60000) return { token: g.token, tokenExp: g.tokenExp };
+  const j = await gFetch(GBASE + GTOKEN, { method: "POST", headers: { Authorization: `ApiKey ${g.key}`, Accept: "application/json" } });
+  const token = j && (j.access_token || j.accessToken || j.token);
+  if (!token) throw gErr("error", "no token");
+  const life = Number(j.expires_in || j.expiresIn) || 86400;
+  return { token, tokenExp: now + life * 1000 };
+}
+const gKg = (w) => { const n = Number(w); if (!n) return null; return Math.round((n > 1000 ? n / 1000 : n) * 10) / 10; };
+function parseGWeights(j) {
+  const out = {};
+  const add = (date, w) => { const kg = gKg(w); if (date && kg && kg > 20 && kg < 400) out[String(date).slice(0, 10)] = kg; };
+  ((j && j.dailyWeightSummaries) || []).forEach((d) => add(d.summaryDate || (d.latestWeight && d.latestWeight.calendarDate), d.latestWeight && d.latestWeight.weight));
+  ((j && j.dateWeightList) || []).forEach((d) => add(d.calendarDate, d.weight));
+  return Object.keys(out).sort().map((date) => ({ date, kg: out[date] }));
+}
+function parseGSteps(j) {
+  const out = {};
+  (Array.isArray(j) ? j : (j && j.values) || []).forEach((d) => { const n = Math.round(Number(d.totalSteps) || 0); if (d.calendarDate && n > 0) out[String(d.calendarDate).slice(0, 10)] = n; });
+  return out;
+}
+function parseGActs(j) {
+  return (Array.isArray(j) ? j : (j && j.activityList) || []).map((a) => {
+    const type = (a.activityType && a.activityType.typeKey) || "";
+    return { date: String(a.startTimeLocal || "").slice(0, 10), type, name: a.activityName || "", mins: Math.round((Number(a.duration) || 0) / 60), km: Math.round((Number(a.distance) || 0) / 100) / 10, cardio: GCARDIO.test(type) };
+  }).filter((a) => a.date);
+}
+function parseGDay(date, sum, sleep) {
+  const s0 = sleep && (sleep.dailySleepDTO || sleep);
+  const secs = s0 && Number(s0.sleepTimeSeconds);
+  const sc = s0 && s0.sleepScores && s0.sleepScores.overall && s0.sleepScores.overall.value;
+  return {
+    date,
+    rhr: (sum && Number(sum.restingHeartRate)) || null,
+    rhr7: (sum && Number(sum.lastSevenDaysAvgRestingHeartRate)) || null,
+    sleepH: secs ? Math.round(secs / 360) / 10 : null,
+    sleepScore: sc ? Number(sc) : null,
+  };
+}
+const GACT_LABEL = (a) => (/run/i.test(a.type) ? "run" : /cycl|bik|ride/i.test(a.type) ? "ride" : /walk|hik/i.test(a.type) ? "walk" : /swim/i.test(a.type) ? "swim" : "cardio");
+// A lighter day is only a suggestion, and only on clear signs.
+function lighterDay(day, today) {
+  if (!day || day.date !== today) return null;
+  if (day.sleepH != null && day.sleepH < 6) return `Garmin shows ${day.sleepH} hours of sleep last night.`;
+  if (day.rhr && day.rhr7 && day.rhr >= day.rhr7 + 5) return `Garmin shows your resting heart rate at ${day.rhr}, up from your usual ${day.rhr7}.`;
+  return null;
+}
+async function garminPull(token, today) {
+  const start = addDays(today, -27);
+  const h = { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } };
+  const calls = [
+    ["weights", `/weight-service/weight/range/${start}/${today}`],
+    ["steps", `/usersummary-service/stats/steps/daily/${start}/${today}`],
+    ["sum", `/usersummary-service/usersummary/daily?calendarDate=${today}`],
+    ["sleep", `/sleep-service/sleep/dailySleep?date=${today}`],
+    ["acts", `/activitylist-service/activities/search/activities?startDate=${addDays(today, -13)}&endDate=${today}&start=0&limit=30`],
+  ];
+  const got = {}, errs = [];
+  for (const [k, p] of calls) {
+    try { got[k] = await gFetch(GBASE + p, h); } catch (e) { errs.push(e); if (e.kind === "blocked" || e.kind === "key" || e.kind === "busy") break; }
+  }
+  if (!Object.keys(got).length) throw errs[0] || gErr("error");
+  return {
+    weights: parseGWeights(got.weights), steps: parseGSteps(got.steps),
+    day: parseGDay(today, got.sum, got.sleep), acts: parseGActs(got.acts),
+    partial: errs.length ? errs[0].kind : null,
+  };
+}
+// Fold Garmin readings into the main data. Returns the same object when nothing changed.
+function mergeGarmin(o, data) {
+  let changed = false;
+  const have = new Set((o.weighins || []).map((w) => w.date));
+  const addW = (data.weights || []).filter((w) => !have.has(w.date)).map((w) => ({ date: w.date, kg: w.kg, src: "garmin" }));
+  if (addW.length) changed = true;
+  const habits = { ...o.habits };
+  Object.entries(data.steps || {}).forEach(([date, n]) => {
+    const cur = (habits[date] && habits[date].steps) || 0;
+    if (n > cur) { habits[date] = { ...blankHabits, ...(habits[date] || {}), steps: n }; changed = true; }
+  });
+  return changed ? { ...o, weighins: [...o.weighins, ...addW], habits } : o;
+}
+const G_MSG = {
+  blocked: "Garmin didn't let the app reach it from this browser. Your key is saved, but syncing can't work this way yet. Weight and steps typed in by hand still work.",
+  key: "Garmin turned the key down. Check it was copied whole and hasn't run out, then paste it again.",
+  busy: "Garmin says there have been too many requests today. The app will try again tomorrow.",
+  error: "Garmin didn't answer properly. The app will try again tomorrow.",
+};
+function gExpiry(g, today) {
+  if (!g.key || !g.expires) return null;
+  const d = daysBetween(today, g.expires);
+  if (d < 0) return { gone: true, text: `Your Garmin key ran out on ${fmtShort(g.expires)}. Make a new one in Garmin Connect and paste it in Coach.` };
+  if (d <= 7) return { gone: false, text: `Your Garmin key runs out on ${fmtShort(g.expires)}. Make a new one in Garmin Connect and paste it in Coach.` };
+  return null;
+}
+
+// A ride, run or walk Garmin logged on a date, if any.
+function gCardioOn(g, date) {
+  const a = ((g && g.acts) || []).filter((x) => x.date === date && x.cardio);
+  if (!a.length) return null;
+  const mins = a.reduce((n, x) => n + x.mins, 0);
+  return { mins, label: GACT_LABEL(a[0]), text: `${mins} min ${GACT_LABEL(a[0])} from Garmin` };
+}
+
+function GarminCard({ g, today, onConnect, onSync, onRemove, busy }) {
+  const [open, setOpen] = useState(!g.key);
+  const [draft, setDraft] = useState("");
+  const [exp, setExp] = useState(g.expires || addDays(today, 90));
+  const ex = gExpiry(g, today);
+  const pulls = [["Weight", "fills the weight trend"], ["Steps", "ticks your steps habit"], ["Sleep and resting heart rate", "suggest a lighter day"], ["Rides, runs and walks", "count as cardio done"]];
+  return (
+    <div>
+      <div style={{ marginTop: 12, padding: 14, borderRadius: 14, background: C.panel }}>
+        {pulls.map(([a, b]) => <div key={a} style={{ fontSize: 14, marginBottom: 4 }}><span style={{ fontWeight: 600 }}>{a}</span> <span style={{ color: C.mist }}>{b}</span></div>)}
+      </div>
+      {g.key ? (
+        <div style={{ marginTop: 12, padding: 12, borderRadius: 12, border: `1px solid ${g.lastErr || (ex && ex.gone) ? C.rose : C.line}` }}>
+          <div style={{ fontWeight: 600 }}>{busy ? "Syncing with Garmin…" : g.lastSync ? `Last sync: ${fmtShort(g.lastSync.slice(0, 10))}` : "Connected, not synced yet"}</div>
+          {g.lastCount && !busy && <div className="sub">{g.lastCount}</div>}
+          {g.lastErr && !busy && <div className="sub" style={{ color: C.rose }}>{G_MSG[g.lastErr] || G_MSG.error}{g.lastCode ? ` (code ${g.lastCode})` : ""}</div>}
+          <div className="sub">{ex ? ex.text : g.expires ? `Key runs out on ${fmtShort(g.expires)}. You'll get a reminder a week before.` : "No expiry date saved for this key."}</div>
+          <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+            <button className="pill go" disabled={busy} onClick={onSync}>Sync now</button>
+            <button className="pill ghost" onClick={() => setOpen(!open)}>Change key</button>
+            <button className="pill ghost" onClick={onRemove}>Disconnect</button>
+          </div>
+        </div>
+      ) : null}
+      {open && (
+        <div style={{ marginTop: 12, padding: 14, borderRadius: 14, background: C.panel }}>
+          <p className="sub" style={{ marginTop: 0 }}>1. On a computer, open Garmin Connect and make a Personal API key. 2. Pick how long it lasts. 90 days is a good balance. 3. Paste it here. It stays on this phone only and is never in a backup.</p>
+          <input className="inp" type="password" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Personal API key" autoComplete="off" aria-label="Garmin Personal API key" />
+          <label className="sub" style={{ display: "block", marginTop: 10 }}>Key runs out on
+            <input className="inp" type="date" value={exp} onChange={(e) => setExp(e.target.value)} style={{ marginTop: 6 }} aria-label="Key expiry date" />
+          </label>
+          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <button className="pill go" disabled={!draft.trim() || busy} onClick={() => { onConnect(draft.trim(), exp); setDraft(""); setOpen(false); }}>Connect Garmin</button>
+            {g.key && <button className="pill ghost" onClick={() => setOpen(false)}>Cancel</button>}
+          </div>
+        </div>
+      )}
+      <p className="sub" style={{ marginTop: 10 }}>Garmin doesn't let personal apps send workouts to your watch, so sessions stay in Sharpen. Weight typed in by hand still works if Garmin is off.</p>
+    </div>
+  );
+}
+
 function Section({ title, sub, children, first }) {
   return (
     <div style={{ marginTop: first ? 22 : 30 }}>
@@ -2729,7 +3108,7 @@ function Section({ title, sub, children, first }) {
   );
 }
 
-function Coach({ s, setS, today, openPlan }) {
+function Coach({ s, setS, today, openPlan, garmin }) {
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
@@ -2902,6 +3281,13 @@ function Coach({ s, setS, today, openPlan }) {
         </div>
       </Section>
 
+      {garmin && GARMIN_ON && (
+        <Section title="Garmin" sub="Sharpen reads your own Garmin Connect data once a day. Nothing is sent back to Garmin.">
+          <GarminCard g={garmin.g} today={today} busy={garmin.busy} onConnect={garmin.connect} onSync={garmin.sync}
+            onRemove={() => { if (window.confirm("Disconnect Garmin? Weights and steps it already filled in stay in your log.")) garmin.remove(); }} />
+        </Section>
+      )}
+
       <Section title="Where your data lives" sub="Everything — your plan, every set, every weigh-in — is stored in this browser on this phone. It never leaves the device and no account is needed. Clearing your browsing data would wipe it, so keep a backup.">
         <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: staleBackup ? C.panel : "transparent", border: staleBackup ? `1px solid ${C.sun}` : "none" }}>
           <div style={{ fontWeight: 600 }}>{s.lastBackup ? `Last backup: ${fmtShort(s.lastBackup)}` : "No backup saved yet"}</div>
@@ -2972,6 +3358,45 @@ export default function App() {
     })();
   }, []);
 
+  // Open Train on the session that's next up, so a missed day rolls on instead of being lost.
+  const rolledRef = useRef(false);
+  useEffect(() => {
+    if (!loaded || rolledRef.current) return;
+    rolledRef.current = true;
+    try { setPickDay(nextUp(s.sessions, today).dow); } catch (e) {}
+  }, [loaded]);
+
+  // Garmin lives in its own store (see the Garmin block). Synced at most once a day.
+  const [g, setGRaw] = useState(gLoad);
+  const [gBusy, setGBusy] = useState(false);
+  const setG = (patch) => setGRaw((o) => { const n = patch === null ? {} : { ...o, ...patch }; gSave(n); return n; });
+  const syncGarmin = async (base) => {
+    const g0 = base || gLoad();
+    if (!g0.key || gBusy) return;
+    setGBusy(true);
+    setG({ lastTry: today });
+    try {
+      const tk = await garminToken(g0);
+      setG(tk);
+      const data = await garminPull(tk.token, today);
+      setS((o) => mergeGarmin(o, data));
+      const bits = [];
+      if (data.weights.length) bits.push(`${data.weights.length} weigh-in${data.weights.length > 1 ? "s" : ""}`);
+      if (Object.keys(data.steps).length) bits.push(`${Object.keys(data.steps).length} days of steps`);
+      if (data.acts.length) bits.push(`${data.acts.length} activit${data.acts.length > 1 ? "ies" : "y"}`);
+      setG({ lastSync: today, lastErr: data.partial, lastCode: null, day: data.day, acts: data.acts,
+        lastCount: bits.length ? `Read ${bits.join(", ")} from the last four weeks.` : "Garmin had nothing new from the last four weeks." });
+    } catch (e) {
+      setG({ lastErr: e.kind || "error", lastCode: e.code || null, ...(e.kind === "key" ? { token: null, tokenExp: null } : {}) });
+    }
+    setGBusy(false);
+  };
+  useEffect(() => {
+    if (!loaded || rescue) return;
+    const g0 = gLoad();
+    if (GARMIN_ON && g0.key && g0.lastTry !== today && !(g0.expires && g0.expires < today)) syncGarmin(g0);
+  }, [loaded]);
+
   useEffect(() => {
     if (!loaded || rescue) return; // never save while a log is sitting there unread
     const t = setTimeout(() => {
@@ -2986,7 +3411,8 @@ export default function App() {
   const h = { ...blankHabits, ...(s.habits[today] || {}) };
   const P = s.profile;
   const dow = dowOf(today);
-  const trained = s.sessions.some((x) => x.date === today);
+  const gDone = !isLiftDay(dow) && !nextUp(s.sessions, today).rolled ? gCardioOn(g, today) : null;
+  const trained = s.sessions.some((x) => x.date === today) || !!gDone;
   const isJab = P.jabDay != null && P.jabDay === dow;
   const checks = [trained, h.protein >= P.proteinTarget, h.water >= P.waterTarget, h.steps >= P.stepsTarget, h.moves >= P.movesTarget, h.pelvic, h.stretch, h.bed];
   if (isJab) checks.push(h.jab);
@@ -2996,7 +3422,7 @@ export default function App() {
   const curKg = [...s.weighins].sort((a, b) => (a.date < b.date ? -1 : 1)).slice(-1)[0];
   const tracking = { ...DEFAULT_PLAN, ...(s.plan || {}) }.trackWeight;
   const coach = coachLine({
-    hour: nzHour(), dow, trained, done, total: checks.length, name: P.name || "you", goal: tracking ? P.goalKg : null,
+    hour: nzHour(), dow, nextDow: nextUp(s.sessions, today).dow, trained, done, total: checks.length, name: P.name || "you", goal: tracking ? P.goalKg : null,
     trainTime: { ...DEFAULT_PLAN, ...(s.plan || {}) }.trainTime,
     toGo: curKg && P.goalKg ? Math.round((curKg.kg - P.goalKg) * 10) / 10 : "A few", weighedToday: s.weighins.some((w) => w.date === today), jab: isJab && !h.jab, travel: cal && cal.travel && !trained,
     weekCount: s.sessions.filter((x) => x.date >= weekStart(today)).length,
@@ -3079,11 +3505,12 @@ export default function App() {
           <button onClick={() => setRecovered(null)} aria-label="Dismiss" style={{ padding: 4 }}><X size={18} /></button>
         </div>
       )}
-      {tab === "today" && <Today s={s} setS={setS} today={today} goTrain={goTrain} openEx={setExOpen} openRoutine={setRoutine} openTight={() => setTightOpen(true)} habitsDone={done} habitsTotal={checks.length} coach={coach} />}
+      {tab === "today" && <Today s={s} setS={setS} today={today} goTrain={goTrain} openEx={setExOpen} openRoutine={setRoutine} openTight={() => setTightOpen(true)} habitsDone={done} habitsTotal={checks.length} coach={coach} g={g} gDone={gDone} />}
       {tab === "train" && <Train s={s} setS={setS} today={today} pickDay={pickDay} setPickDay={setPickDay} openEx={setExOpen} openPlan={() => setPlanOpen(true)} />}
       {tab === "progress" && <Progress s={s} setS={setS} today={today} />}
       {tab === "library" && <Library openEx={setExOpen} openTight={() => setTightOpen(true)} />}
-      {tab === "coach" && <Coach s={s} setS={setS} today={today} openPlan={() => setPlanOpen(true)} />}
+      {tab === "coach" && <Coach s={s} setS={setS} today={today} openPlan={() => setPlanOpen(true)}
+        garmin={{ g, busy: gBusy, sync: () => syncGarmin(), connect: (key, expires) => { const n = { key, expires, token: null, tokenExp: null, lastErr: null, lastCode: null, lastSync: null, lastCount: null }; setG(n); syncGarmin({ ...gLoad(), ...n }); }, remove: () => setG(null) }} />}
       {exOpen && <ExerciseSheet id={exOpen} onClose={() => setExOpen(null)} />}
       {routine && <RoutineSheet which={routine} onClose={() => setRoutine(null)} />}
       {planOpen && <PlanSheet s={s} setS={setS} onClose={() => setPlanOpen(false)} />}
