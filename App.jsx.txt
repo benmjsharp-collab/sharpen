@@ -1159,17 +1159,96 @@ const sessionFor = (key) => (key === "travel" ? TRAVEL : key === "backcare" ? BA
 const WARM_MINS = 9; // 5 min warm-up + about 4 min movement block
 const isLiftDay = (d) => !!(DAYS[d] && DAYS[d].items.some((x) => x.sets));
 const slotOf = (x) => (typeof x.slot === "number" ? x.slot : typeof x.key === "number" ? x.key : null);
+/* ---------- what's next: a rotation by muscle group, not by weekday ----------
+   The lifting sessions form one list (in the plan's week order). Whenever you train,
+   the app offers the session after the last one you did, so skipping a day never
+   skips a muscle group. Two guards sit on top of the list:
+   - recovery: a session whose main muscle group was worked hard too recently is
+     passed over for the next one that's fully recovered;
+   - nothing left behind: if a group has gone 6+ days without work, the next
+     session that trains it moves to the front.
+   Everything is worked out from the saved sessions, so nothing new is stored. */
+const GROUPS = [["push", "Push", "chest, shoulders, triceps"], ["pull", "Pull", "back, biceps"], ["legs", "Legs", "quads, hamstrings, glutes"], ["core", "Core", "abs, trunk"]];
+const PAT_GROUP = { hpush: ["push", 1], vpush: ["push", 1], tri: ["push", 0.5], delt: ["push", 0.5], hpull: ["pull", 1], vpull: ["pull", 1], bi: ["pull", 0.5],
+  squat: ["legs", 1], hinge: ["legs", 1], lunge: ["legs", 1], quad: ["legs", 0.5], ham: ["legs", 0.5], glute: ["legs", 0.5], calf: ["legs", 0.5], core: ["core", 1], carry: ["core", 0.5] };
+const READY_DAYS = { push: 2, pull: 2, legs: 2, core: 1 };
+const DUE_DAYS = 6;
+const groupOf = (id) => { const e = EX[id]; return e && e.g === "strength" ? PAT_GROUP[e.pat] || null : null; };
+// Hard sets each muscle group got from a list of items (done sets, or planned sets).
+function groupLoad(items, planned) {
+  const out = {};
+  (items || []).forEach((it) => {
+    const gw = groupOf(it.id); if (!gw || !it.sets) return;
+    const n = planned ? (typeof it.sets === "number" ? it.sets : it.sets.length) : (Array.isArray(it.sets) ? it.sets.filter((q) => q.done).length : 0);
+    out[gw[0]] = (out[gw[0]] || 0) + n * gw[1];
+  });
+  return out;
+}
+// The groups a planned session is mainly about.
+function mainGroups(day) {
+  const L = groupLoad((day && day.items) || [], true);
+  const tot = Object.values(L).reduce((a, b) => a + b, 0);
+  return tot ? Object.keys(L).filter((g) => L[g] >= tot * 0.25) : [];
+}
+// When each group was last worked hard (2+ hard sets), and whether it's ready again.
+function muscleState(sessions, today) {
+  const last = {};
+  (sessions || []).forEach((x) => {
+    if (!x.date || x.date > today) return;
+    const L = groupLoad(x.items, false);
+    Object.entries(L).forEach(([g, n]) => { if (n >= 2 && (!last[g] || x.date > last[g])) last[g] = x.date; });
+  });
+  const out = {};
+  GROUPS.forEach(([g]) => {
+    const days = last[g] ? daysBetween(last[g], today) : null;
+    out[g] = { last: last[g] || null, days, ready: days == null || days >= READY_DAYS[g], due: days == null || days >= DUE_DAYS, readyOn: last[g] ? addDays(last[g], READY_DAYS[g]) : null };
+  });
+  return out;
+}
 function nextUp(sessions, today) {
-  const dow = dowOf(today), ws = weekStart(today);
+  const dow = dowOf(today);
   const order = [0, 1, 2, 3, 4, 5, 6].filter(isLiftDay).sort((a, b) => weekOrder(a) - weekOrder(b));
-  const week = (sessions || []).filter((x) => x.date >= ws && x.date <= today);
-  const done = new Set(week.map(slotOf).filter((k) => k != null));
-  const pending = order.filter((d) => !done.has(d));
-  const due = order.filter((d) => weekOrder(d) <= weekOrder(dow)).length;
-  const trainedToday = week.some((x) => x.date === today);
-  const behind = order.length - pending.length < due;
-  const pick = !trainedToday && pending.length && behind ? pending[0] : dow;
-  return { dow: pick, rolled: pick !== dow, left: pending.length, from: pick !== dow ? DOWL[pick] : null };
+  const past = (sessions || []).filter((x) => x.date && x.date <= today);
+  const todays = past.filter((x) => x.date === today);
+  const ms = muscleState(past.filter((x) => x.date < today), today);
+  if (todays.length) {
+    const k = slotOf(todays[todays.length - 1]);
+    return { dow: k != null && DAYS[k] ? k : dow, rolled: false, from: null, done: true, ms: muscleState(past, today), queue: [] };
+  }
+  if (!order.length) return { dow, rolled: false, from: null, ms, queue: [] };
+  // Where the list stands: the slot of the most recent lifting session.
+  let lastSlot = null;
+  const sorted = [...past].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  for (let i = sorted.length - 1; i >= 0; i--) { const k = slotOf(sorted[i]); if (k != null && order.includes(k)) { lastSlot = k; break; } }
+  const start = lastSlot == null ? 0 : (order.indexOf(lastSlot) + 1) % order.length;
+  const rot = order.map((_, i) => order[(start + i) % order.length]);
+  const okay = (d) => mainGroups(DAYS[d]).every((g) => ms[g].ready);
+  const hitsDue = (d) => mainGroups(DAYS[d]).some((g) => ms[g].due);
+  let pick = rot.find((d) => okay(d) && hitsDue(d));
+  let why = pick == null ? null : pick === rot[0] ? "next" : "due";
+  if (pick == null) { pick = rot.find(okay); why = pick === rot[0] ? "next" : pick != null ? "recovering" : null; }
+  let rest = false;
+  if (pick == null) { rest = true; pick = rot[0]; why = "rest"; }
+  const queue = rot.filter((d) => d !== pick).slice(0, 2);
+  const skipped = rot[0] !== pick ? rot[0] : null;
+  return { dow: pick, rolled: true, from: null, why, rest, skipped, ms, queue, cardio: [0, 1, 2, 3, 4, 5, 6].filter((d) => !isLiftDay(d) && DAYS[d] && DAYS[d].items.some((x) => x.min && x.id !== "walk")).sort((a, b) => weekOrder(a) - weekOrder(b))[0] };
+}
+// One line on why this session is next.
+function nextWhy(nu) {
+  if (!nu || nu.done) return null;
+  const list = (a) => (a.length > 1 ? a.slice(0, -1).join(", ") + " and " + a[a.length - 1] : a[0] || "");
+  if (nu.why === "rest") return "Everything is still recovering from your last sessions. Cardio or a stretch suits today, or go ahead if you feel fresh.";
+  if (nu.why === "due") {
+    const due = mainGroups(DAYS[nu.dow]).filter((g) => nu.ms[g].due);
+    const nm = list(due.map((g) => GROUPS.find((x) => x[0] === g)[1]));
+    const seen = due.filter((g) => nu.ms[g].last);
+    return seen.length ? `${nm} last went hard ${Math.max(...seen.map((g) => nu.ms[g].days))} days ago, so this comes first.` : `${nm} hasn't had a session yet, so this comes first.`;
+  }
+  if (nu.why === "recovering" && nu.skipped != null) {
+    const tired = mainGroups(DAYS[nu.skipped]).filter((g) => !nu.ms[g].ready).map((g) => GROUPS.find((x) => x[0] === g)[1].toLowerCase());
+    return `${DAYS[nu.skipped].title} waits a day so your ${list(tired)} can recover.`;
+  }
+  return "Next on the list after your last session. Any day, morning or afternoon.";
 }
 // Re-pair supersets after the list changes: 2nd with 3rd, 4th with 5th, as buildDays does.
 function pairUp(items) {
@@ -1242,7 +1321,7 @@ const OUTCOMES = [
 
 /* ---------- storage ---------- */
 const KEY = "sharpen-v1";
-export const APP_VERSION = "2.2.0";
+export const APP_VERSION = "2.3.0";
 
 /* Storage, written on the assumption that the device will try to lose your log.
    A real training history was lost to this: the phone cleared the app's storage,
@@ -1736,6 +1815,30 @@ function Toggle({ on, onClick, label }) {
 }
 const Chip = ({ onClick, children }) => <button onClick={onClick} style={{ background: C.panel, borderRadius: 999, padding: "8px 12px", fontSize: 13, marginRight: 6, marginBottom: 6 }}>{children}</button>;
 
+function MuscleRow({ ms, today }) {
+  if (!ms) return null;
+  const when = (k) => { const d = daysBetween(today, k); return d <= 1 ? "tomorrow" : DOWL[dowOf(k)]; };
+  return (
+    <div style={{ marginTop: 14 }}>
+      <div className="sub" style={{ marginBottom: 6 }}>Muscle groups</div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6 }}>
+        {GROUPS.map(([g, name]) => {
+          const m = ms[g];
+          const due = m.ready && m.due && m.last;
+          const text = !m.ready ? `Recovering, ready ${when(m.readyOn)}` : due ? `Due, ${m.days} days since` : m.last ? "Ready to go hard" : "Fresh, not logged yet";
+          const col = !m.ready ? C.mist : due ? C.sun : C.sage;
+          return (
+            <div key={g} style={{ background: C.panel, borderRadius: 12, padding: "10px 12px", borderLeft: `3px solid ${col}` }}>
+              <div style={{ fontWeight: 600, fontSize: 15 }}>{name}</div>
+              <div style={{ fontSize: 13, color: col }}>{text}</div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habitsDone, habitsTotal, coach, g, gDone }) {
   const [editP, setEditP] = useState(false);
   const h = { ...blankHabits, ...(s.habits[today] || {}) };
@@ -1746,7 +1849,9 @@ function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habits
   const travel = cal && cal.travel;
   const trained = s.sessions.some((x) => x.date === today) || !!gDone;
   const nu = nextUp(s.sessions, today);
-  const plan = DAYS[nu.dow];
+  const showDow = nu.rest && nu.cardio != null ? nu.cardio : nu.dow;
+  const plan = DAYS[showDow];
+  const why = !trained && !travel ? nextWhy(nu) : null;
   const lighter = !trained ? lighterDay(g && g.day, today) : null;
   const gEx = gExpiry(g || {}, today);
   const isJab = P.jabDay != null && P.jabDay === dow;
@@ -1758,17 +1863,19 @@ function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habits
       <div className="wrap">
         {/* session */}
         <div style={{ background: C.panel, borderRadius: 20, padding: 18, marginTop: 4 }}>
-          <div className="sub">{travel ? "Travel day" : nu.rolled ? `Next up: ${nu.from}'s session` : `${DOWL[dow]}'s session`}</div>
+          <div className="sub">{travel ? "Travel day" : nu.done || trained ? "Today's session" : nu.rest ? "Recovery day" : "Next up"}</div>
           <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 4 }}>
             <div style={{ flex: 1 }}>
               <div className="h2" style={{ fontSize: 22 }}>{travel ? TRAVEL.title : plan.title}</div>
               <div className="sub">{travel ? TRAVEL.sub : plan.sub}</div>
+              {why && <div className="sub" style={{ marginTop: 4, color: C.paper }}>{why}</div>}
+              {!travel && !trained && nu.queue && nu.queue.length > 0 && !nu.rest && <div className="sub" style={{ marginTop: 2 }}>After that: {nu.queue.map((d) => DAYS[d].title).join(", then ")}.</div>}
               {!travel && !trained && plan.items.some((x) => x.sets) && <div className="sub" style={{ marginTop: 4 }}>{lighter ? `${lighter} A shorter session, or cardio with one power set, would suit today.` : "Short on time or later in the day? Pick 20 to 75 minutes on Train."}</div>}
               {gDone && !s.sessions.some((x) => x.date === today) && <div className="sub" style={{ marginTop: 4, color: C.sage }}>{gDone.text} counts as today's cardio.</div>}
             </div>
             {trained ? <div style={{ color: C.sage, fontWeight: 700, display: "flex", gap: 6, alignItems: "center" }}><Check size={18} />Done</div>
               : (travel || (plan.items && plan.items.length))
-                ? <button className="pill go" onClick={() => goTrain(travel ? "travel" : nu.dow)}>{s.active ? "Resume" : "Start"}</button>
+                ? <button className="pill go" onClick={() => goTrain(travel ? "travel" : showDow)}>{s.active ? "Resume" : "Start"}</button>
                 : null}
           </div>
           <div style={{ display: "flex", gap: 6, marginTop: 14, overflowX: "auto" }}>
@@ -1779,6 +1886,9 @@ function Today({ s, setS, today, goTrain, openEx, openRoutine, openTight, habits
             ))}
           </div>
         </div>
+
+        {/* muscle groups: what's recovered and ready to go hard */}
+        <MuscleRow ms={nu.ms} today={today} />
 
         {gEx && <div style={{ marginTop: 12, padding: 12, borderRadius: 14, border: `1px solid ${gEx.gone ? C.rose : C.sun}`, fontSize: 14 }}>{gEx.text}</div>}
 
@@ -1964,6 +2074,9 @@ function Train({ s, setS, today, pickDay, setPickDay, openEx, openPlan }) {
     const base = sessionFor(key);
     const nu = nextUp(s.sessions, today);
     const trainedToday = s.sessions.some((x) => x.date === today);
+    const lifts = [0, 1, 2, 3, 4, 5, 6].filter(isLiftDay).sort((a, b) => weekOrder(a) - weekOrder(b));
+    const others = [0, 1, 2, 3, 4, 5, 6].filter((d) => !isLiftDay(d) && DAYS[d] && DAYS[d].items.some((x) => x.id !== "walk")).sort((a, b) => weekOrder(a) - weekOrder(b));
+    const chipDays = [...lifts, ...others, "travel"];
     const flexible = typeof key === "number" && base.items.length > 0 && base.items.some((x) => x.min || x.sets);
     const lifting = typeof key === "number" && isLiftDay(key);
     const mins = fitMins || uPlan.mins;
@@ -1976,14 +2089,14 @@ function Train({ s, setS, today, pickDay, setPickDay, openEx, openPlan }) {
       <div className="wrap" style={{ paddingTop: 28 }}>
         <h1 className="h1">Train</h1>
         <div style={{ display: "flex", gap: 6, overflowX: "auto", margin: "16px 0" }}>
-          {[1, 2, 3, 4, 5, 6, 0, "travel"].map((d) => (
-            <button key={d} onClick={() => setPickDay(d)} style={{ padding: "8px 12px", borderRadius: 999, flexShrink: 0, background: pickDay === d ? C.sun : C.panel, color: pickDay === d ? C.night : C.paper, fontWeight: 600, fontSize: 14 }}>
-              {d === "travel" ? "Hotel" : DOW[d]}{d === nu.dow && !trainedToday ? " ·" : ""}
+          {chipDays.map((d) => (
+            <button key={d} onClick={() => setPickDay(d)} style={{ padding: "8px 12px", borderRadius: 999, flexShrink: 0, background: pickDay === d ? C.sun : C.panel, color: pickDay === d ? C.night : C.paper, fontWeight: 600, fontSize: 14, whiteSpace: "nowrap" }}>
+              {d === "travel" ? "Hotel" : DAYS[d].title}{d === nu.dow && !trainedToday && !nu.rest ? " ·" : ""}
             </button>
           ))}
         </div>
-        {key === nu.dow && nu.rolled && (
-          <div className="sub" style={{ marginBottom: 10 }}>Next up. {nu.from}'s session rolled on, so nothing's lost. Morning or afternoon, it's the same session.</div>
+        {(key === nu.dow || (nu.rest && key === nu.cardio)) && !trainedToday && (
+          <div className="sub" style={{ marginBottom: 10 }}>{nu.rest ? nextWhy(nu) : `Next up. ${nextWhy(nu)}`}</div>
         )}
         {lifting && (
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }} role="group" aria-label="Kind of session">
@@ -3363,7 +3476,7 @@ export default function App() {
   useEffect(() => {
     if (!loaded || rolledRef.current) return;
     rolledRef.current = true;
-    try { setPickDay(nextUp(s.sessions, today).dow); } catch (e) {}
+    try { const nu0 = nextUp(s.sessions, today); setPickDay(nu0.rest && nu0.cardio != null ? nu0.cardio : nu0.dow); } catch (e) {}
   }, [loaded]);
 
   // Garmin lives in its own store (see the Garmin block). Synced at most once a day.
@@ -3411,7 +3524,7 @@ export default function App() {
   const h = { ...blankHabits, ...(s.habits[today] || {}) };
   const P = s.profile;
   const dow = dowOf(today);
-  const gDone = !isLiftDay(dow) && !nextUp(s.sessions, today).rolled ? gCardioOn(g, today) : null;
+  const gDone = nextUp(s.sessions, today).rest ? gCardioOn(g, today) : null;
   const trained = s.sessions.some((x) => x.date === today) || !!gDone;
   const isJab = P.jabDay != null && P.jabDay === dow;
   const checks = [trained, h.protein >= P.proteinTarget, h.water >= P.waterTarget, h.steps >= P.stepsTarget, h.moves >= P.movesTarget, h.pelvic, h.stretch, h.bed];
